@@ -5,14 +5,12 @@ import csv
 import gzip
 import json
 import base64
-import zipfile
 from datetime import datetime, timedelta, timezone
 
 import jwt
 import requests
 from dotenv import load_dotenv
 from google.oauth2 import service_account
-from google.cloud import storage
 from googleapiclient.discovery import build
 
 
@@ -31,7 +29,6 @@ APPSTORE_PRIVATE_KEY_PATH = os.getenv("APPSTORE_PRIVATE_KEY_PATH", "").strip()
 
 GOOGLE_SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
 GOOGLE_DELEGATED_USER = os.getenv("GOOGLE_DELEGATED_USER", "").strip()
-GOOGLE_PLAY_BUCKET = os.getenv("GOOGLE_PLAY_BUCKET", "pubsite_prod_9007450408112521222").strip()
 
 STATE_FILE = os.getenv("STATE_FILE", "combined_revenue_state.json").strip()
 
@@ -78,7 +75,7 @@ def save_state(state):
 
 
 def get_target_report_date():
-    # App Store는 T-2가 안정적, Google Play도 동일하게 맞춤
+    # App Store는 T-2가 안정적
     return (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")
 
 
@@ -196,78 +193,6 @@ def calculate_appstore_revenue_krw(report_text: str) -> int:
 def get_appstore_revenue(report_date: str) -> int:
     report_text = download_appstore_sales_report(report_date)
     return calculate_appstore_revenue_krw(report_text)
-
-
-# =========================
-# Google Play
-# =========================
-def get_storage_client():
-    return storage.Client.from_service_account_json(GOOGLE_SERVICE_ACCOUNT_FILE)
-
-
-def get_googleplay_revenue(report_date: str) -> int:
-    """
-    Google Play earnings 버킷에서 해당 월의 zip 파일을 다운로드 후
-    Transaction Date 기준으로 당일 순매출(Charge + Google fee 합산) 반환.
-    파일명 예시: earnings_202603_XXXXXXXXXXXXXXXXX.zip
-    """
-    yyyymm = datetime.strptime(report_date, "%Y-%m-%d").strftime("%Y%m")
-    prefix = f"earnings/earnings_{yyyymm}_"
-
-    client = get_storage_client()
-    bucket = client.bucket(GOOGLE_PLAY_BUCKET)
-    blobs = list(bucket.list_blobs(prefix=prefix))
-
-    if not blobs:
-        print(f"[Google Play] No earnings file found for {yyyymm}")
-        return 0
-
-    # 같은 달에 파일이 여러 개일 경우 가장 최신 파일 사용
-    blobs.sort(key=lambda b: b.name)
-    blob = blobs[-1]
-
-    zip_bytes = blob.download_as_bytes()
-
-    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        csv_name = next((n for n in zf.namelist() if n.endswith(".csv")), None)
-        if not csv_name:
-            raise RuntimeError(f"[Google Play] No CSV in zip: {blob.name}")
-        csv_text = zf.read(csv_name).decode("utf-8")
-
-    reader = csv.DictReader(io.StringIO(csv_text))
-    total_krw = 0.0
-
-    for row in reader:
-        tx_date_raw = row.get("Transaction Date", "").strip()
-        amount_raw = row.get("Amount (Merchant Currency)", "").strip()
-        merchant_currency = row.get("Merchant Currency", "KRW").strip()
-        tx_type = row.get("Transaction Type", "").strip()
-
-        # Charge(매출) 및 Google fee(수수료, 음수) 모두 합산 → 순매출
-        if tx_type not in ("Charge", "Google fee"):
-            continue
-
-        # Transaction Date 형식: "Jul 25, 2024" → 파싱 후 비교
-        try:
-            tx_date = datetime.strptime(tx_date_raw, "%b %d, %Y").strftime("%Y-%m-%d")
-        except ValueError:
-            continue
-
-        if tx_date != report_date:
-            continue
-
-        try:
-            amount = float(amount_raw)
-        except (ValueError, TypeError):
-            continue
-
-        if merchant_currency == "KRW":
-            total_krw += amount
-        else:
-            usd_rates = get_exchange_rates()
-            total_krw += convert_to_krw(amount, merchant_currency, usd_rates)
-
-    return round(total_krw)
 
 
 # =========================
@@ -439,22 +364,16 @@ def get_website_revenue(target_report_date: str):
 # =========================
 # Slack
 # =========================
-def send_slack_combined_message(
-    report_date: str,
-    appstore_revenue: int,
-    googleplay_revenue: int,
-    website_revenue: int,
-):
-    total_revenue = appstore_revenue + googleplay_revenue + website_revenue
+def send_slack_combined_message(report_date: str, appstore_revenue: int, website_revenue: int):
+    total_revenue = appstore_revenue + website_revenue
 
     message = {
         "text": (
             f"📊 Daily Revenue\n\n"
             f"Date: {report_date}\n\n"
-            f"🍎 App Store:    ₩{appstore_revenue:,.0f}\n"
-            f"▶️  Google Play:  ₩{googleplay_revenue:,.0f}\n"
-            f"🌐 Website:      ₩{website_revenue:,.0f}\n\n"
-            f"💰 Total:        ₩{total_revenue:,.0f}"
+            f"🍎 App Store: ₩{appstore_revenue:,.0f}\n"
+            f"🌐 Website: ₩{website_revenue:,.0f}\n\n"
+            f"💰 Total: ₩{total_revenue:,.0f}"
         )
     }
 
@@ -477,7 +396,6 @@ def main():
         return
 
     appstore_revenue = get_appstore_revenue(report_date)
-    googleplay_revenue = get_googleplay_revenue(report_date)
     website_data = get_website_revenue(report_date)
 
     if not website_data:
@@ -486,7 +404,6 @@ def main():
     send_slack_combined_message(
         report_date=report_date,
         appstore_revenue=appstore_revenue,
-        googleplay_revenue=googleplay_revenue,
         website_revenue=website_data["revenue_krw"],
     )
 
@@ -498,7 +415,6 @@ def main():
         {
             "report_date": report_date,
             "appstore_revenue": appstore_revenue,
-            "googleplay_revenue": googleplay_revenue,
             "website_revenue": website_data["revenue_krw"],
             "website_subject": website_data["subject"],
             "website_email_date": website_data["email_date"],
